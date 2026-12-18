@@ -3,7 +3,7 @@
 
 //! HTTP client for the Anthropic API.
 
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
 
 use reqwest::{Client, RequestBuilder, Response};
 use serde::Deserialize;
@@ -100,7 +100,7 @@ impl AntropologiaClient {
     ) -> Option<Result<StreamEvent>> {
         let sse = match event_res {
             Ok(ev) => ev,
-            Err(e) => return Some(Err(AntropologiaError::Stream(e.to_string()))),
+            Err(e) => return Some(Err(stream_error(e))),
         };
         let data = sse.data?;
         let trimmed = data.trim();
@@ -167,6 +167,20 @@ impl AntropologiaClient {
                 retry_after,
             },
         })
+    }
+}
+
+/// Classifies a codec error as a transient transport failure or a permanent stream error.
+fn stream_error(error: LinesCodecError) -> AntropologiaError {
+    match error {
+        // `LinesCodec` reports a non-UTF-8 line as `InvalidData`; a retry reads the same bytes.
+        LinesCodecError::Io(e) if e.kind() == ErrorKind::InvalidData => {
+            AntropologiaError::Stream(e.to_string())
+        }
+        LinesCodecError::Io(e) => AntropologiaError::StreamTransport(e),
+        LinesCodecError::MaxLineLengthExceeded => {
+            AntropologiaError::Stream(LinesCodecError::MaxLineLengthExceeded.to_string())
+        }
     }
 }
 
@@ -240,3 +254,7 @@ impl AntropologiaClientBuilder {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;

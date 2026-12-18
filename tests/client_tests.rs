@@ -381,3 +381,113 @@ async fn undecodable_responses_are_not_retryable() -> anyhow::Result<()> {
     assert!(!err.is_retryable());
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_disconnects_are_retryable() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let timeout = Duration::from_secs(5);
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = tokio::time::timeout(timeout, listener.accept()).await??;
+
+        // Read the whole request first: dropping the socket with unread request bytes sends
+        // RST, which can discard response bytes the client has not read yet.
+        let mut buffer = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0u8; 1024];
+            let n = tokio::time::timeout(timeout, socket.read(&mut chunk)).await??;
+            anyhow::ensure!(n > 0, "client closed before sending a full request");
+            buffer.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buffer[..header_end]).to_lowercase();
+        let content_length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map(|value| value.trim().parse::<usize>())
+            .transpose()?
+            .unwrap_or(0);
+        while buffer.len() < header_end + content_length {
+            let mut chunk = [0u8; 1024];
+            let n = tokio::time::timeout(timeout, socket.read(&mut chunk)).await??;
+            anyhow::ensure!(n > 0, "client closed before sending the full body");
+            buffer.extend_from_slice(&chunk[..n]);
+        }
+
+        let event = sse(&[json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 5, "output_tokens": 1}}})]);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n",
+            event.len()
+        );
+        socket.write_all(response.as_bytes()).await?;
+        socket.flush().await?;
+
+        // Wait until the client has the first event, then cut the chunked body short: the
+        // chunk-size line promises 255 bytes and fewer follow, with no newline in them.
+        tokio::time::timeout(timeout, first_seen_rx).await??;
+        socket.write_all(b"ff\r\ndata: {\"type\":\"con").await?;
+        socket.flush().await?;
+        drop(socket);
+        Ok::<(), anyhow::Error>(())
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let client = AntropologiaClient::builder("test-key")
+        .base_url(format!("http://{address}"))
+        .client(http)
+        .build();
+
+    let mut stream = tokio::time::timeout(timeout, client.messages_stream(&request())).await??;
+    let first = tokio::time::timeout(timeout, stream.next())
+        .await?
+        .expect("the stream yields the first event");
+    assert!(
+        matches!(first, Ok(StreamEvent::MessageStart { .. })),
+        "{first:?}"
+    );
+    first_seen_tx
+        .send(())
+        .map_err(|()| anyhow::anyhow!("server task ended early"))?;
+    let second = tokio::time::timeout(timeout, stream.next())
+        .await?
+        .expect("the stream yields the disconnect");
+
+    let err = second.expect_err("the body was cut off");
+    assert!(
+        matches!(err, AntropologiaError::StreamTransport(_)),
+        "{err:?}"
+    );
+    assert!(err.is_retryable());
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_utf8_stream_lines_are_not_retryable() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_bytes(b"data: \xff\n\n".to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    let mut stream = client(&server).messages_stream(&request()).await?;
+    let first = stream.next().await.expect("the stream yields an error");
+
+    let err = first.expect_err("the line is not UTF-8");
+    assert!(matches!(err, AntropologiaError::Stream(_)), "{err:?}");
+    assert!(!err.is_retryable());
+    Ok(())
+}
