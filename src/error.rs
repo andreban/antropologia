@@ -36,15 +36,30 @@ pub enum AntropologiaError {
         retry_after: Option<Duration>,
     },
 
-    /// Streaming / SSE decoding error.
+    /// Stream error that will not go away on retry: an undecodable SSE line (for example a
+    /// non-UTF-8 line), a line over a configured maximum length (none is configured today), or
+    /// out-of-order stream events reported by [`crate::types::MessageAccumulator`].
     #[error("Stream error: {0}")]
     Stream(String),
+
+    /// The SSE response body failed to read mid-stream, for example a reset connection or a
+    /// truncated chunk. Transient: retrying may succeed, but the caller must decide whether
+    /// output already received makes a retry unsafe.
+    ///
+    /// For a reqwest body failure the payload wraps the [`reqwest::Error`], reachable with
+    /// [`std::io::Error::get_ref`] and a downcast. Stop reading the stream at the first error.
+    #[error("Stream error: {0}")]
+    StreamTransport(#[source] std::io::Error),
 }
 
 impl AntropologiaError {
     /// Whether retrying the same request may succeed: rate limits (429), server errors (5xx),
-    /// overload (529), and failures to connect or timeouts. Other transport errors, such as an
-    /// invalid URL or header, fail the same way every time.
+    /// overload (529), failures to connect or timeouts, and stream bodies that disconnect
+    /// mid-response. Other transport errors, such as an invalid URL or header, fail the same
+    /// way every time.
+    ///
+    /// For a stream, retrying restarts the response from the beginning, so events already
+    /// received come again.
     pub fn is_retryable(&self) -> bool {
         match self {
             AntropologiaError::Http(error) => error.is_connect() || error.is_timeout(),
@@ -58,6 +73,7 @@ impl AntropologiaError {
                         "rate_limit_error" | "overloaded_error" | "api_error"
                     )
             }
+            AntropologiaError::StreamTransport(_) => true,
             AntropologiaError::Json(_) | AntropologiaError::Stream(_) => false,
         }
     }
