@@ -36,7 +36,8 @@ pub enum AntropologiaError {
         retry_after: Option<Duration>,
     },
 
-    /// Stream error that will not go away on retry: an undecodable or over-long SSE line, or
+    /// Stream error that will not go away on retry: an undecodable SSE line (for example a
+    /// non-UTF-8 line), a line over a configured maximum length (none is configured today), or
     /// out-of-order stream events reported by [`crate::types::MessageAccumulator`].
     #[error("Stream error: {0}")]
     Stream(String),
